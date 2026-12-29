@@ -1,0 +1,4 @@
+#pragma once
+namespace rddragon {
+inline constexpr unsigned char dragonMask[] = { @bytes@ };
+}

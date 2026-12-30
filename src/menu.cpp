@@ -42,7 +42,6 @@ using Show = void (*)(const char *, int, void *, void (*)(void *), int, Control 
 using Close = void (*)(const char *);
 Show show = nullptr;
 Close closeWindow = nullptr;
-using ExitGame = void (*)();
 ExitGame exitGame = nullptr;
 Control label(const char *value, int size = 0) {
     Control c{};
@@ -68,7 +67,7 @@ struct Loader {
     Choice choice;
     string error, session;
     size_t page = 0;
-    int64_t nextCheck = 0, replyDeadline = 0;
+    int64_t nextCheck = 0, replyDeadline = 0, prepareUntil = 0;
     bool visible = false, waiting = false, importing = false, valid = false;
     int secondsLeft = 0;
     bool queuedRestart = false;
@@ -94,6 +93,10 @@ void enqueue(void *ptr) {
         panel.queued = *static_cast<Command *>(ptr);
 }
 void hide(void *) {
+    if (ui.prepareUntil) {
+        ui.prepareUntil = 0;
+        cancelReopen();
+    }
     if (picker.busy)
         picker.cancel();
     if (nativePanel)
@@ -210,6 +213,9 @@ void draw() {
         } else {
             note("Waiting for RdDragon...");
         }
+    } else if (ui.prepareUntil) {
+        note("Preparing restart...", TextRole::Heading);
+        button("Cancel change", Action::Cancel);
     } else if (c.restart) {
         note("Restarting Minecraft...", TextRole::Heading);
         note("Wait for the new window to open.");
@@ -300,8 +306,11 @@ void request(const char *op) {
         if (ui.error.empty() && restart) {
             if (!armReopen())
                 ui.error = "Reopening is unavailable. Your selection was saved.";
-            else
+            else {
                 ui.watching = true;
+                if (exitGame)
+                    ui.prepareUntil = monotonicMs() + 3000;
+            }
         }
         loadLibrary(ui.catalog);
         choose(nullptr);
@@ -386,6 +395,28 @@ void apply(Command cmd) {
 void step() {
     Command cmd = panel.queued;
     panel.queued = {};
+    if (ui.prepareUntil) {
+        if (cmd.action == Action::Close || cmd.action == Action::Cancel) {
+            ui.prepareUntil = 0;
+            cancelReopen();
+        } else {
+            const bool ready = waiterReady();
+            if (!ready && monotonicMs() < ui.prepareUntil)
+                return;
+            ui.prepareUntil = 0;
+            if (ready && worldFilesClosed()) {
+                ui.catalog.restart = true;
+                draw();
+                exitGame();
+                return;
+            }
+            cancelReopen();
+            ui.error = ready ? "Cannot verify that your world is closed. Save and exit to the title screen."
+                             : "Reopening is unavailable. Your selection was saved.";
+            draw();
+            return;
+        }
+    }
     if (ui.watching && !supervised) {
         timespec now{};
         clock_gettime(CLOCK_MONOTONIC, &now);
@@ -393,7 +424,7 @@ void step() {
             ui.nextCheck = now.tv_sec + 1;
             if (!hasWaiter()) {
                 ui.watching = false;
-                if (ui.visible && cmd.action == Action::None && !ui.catalog.pendingOp.empty()) {
+                if (!exitGame && ui.visible && cmd.action == Action::None && !ui.catalog.pendingOp.empty()) {
                     ui.error = "Time expired. Your selection is still saved.";
                     draw();
                 }
@@ -402,6 +433,10 @@ void step() {
     }
     if (!ui.visible && !ui.restartSent && !picker.busy && cmd.action == Action::None)
         return;
+    // mod_init runs before GameActivity_onCreate. Resolve the stock client
+    // path on opening the menu, not during every frame of gameplay.
+    if (!exitGame && (cmd.action == Action::List || cmd.action == Action::Import) && canReopen())
+        exitGame = activityExit();
     if (cmd.action == Action::Close && closeWindow) {
         hide(nullptr);
         if (!nativePanel)
@@ -559,7 +594,8 @@ void setupMenu() {
     closeWindow = reinterpret_cast<Close>(dlsym(api, "mcpelauncher_close_window"));
     exitGame = reinterpret_cast<ExitGame>(dlsym(api, "lunar_request_exit_v1"));
     supervised = exitGame && supervisor::catalogStamp().inode;
-    if (!supervised)
+    // The native exit callback also works with our one-shot portable relauncher.
+    if (!supervised && exitGame && !canReopen())
         exitGame = nullptr;
     static Command import{Action::Import}, list{Action::List};
     static Entry commands[] = {{"Import RD", &import, off, enqueue, 0, nullptr},

@@ -1,12 +1,33 @@
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include "library.hpp"
 #include <cstring>
+#include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
 namespace rddragon {
 namespace {
+// GameActivity is owned by the launcher. Only pass the opaque pointer back
+// to its own finish callback. No offsets or private Minecraft structures.
+struct GameActivity;
+using Create = void (*)(GameActivity *, void *, size_t);
+using Finish = void (*)(GameActivity *);
+void *originalCreate = nullptr;
+std::atomic<GameActivity *> activity{nullptr};
+Finish finish = nullptr;
+void onCreate(GameActivity *current, void *saved, size_t bytes) {
+    reinterpret_cast<Create>(originalCreate)(current, saved, bytes);
+    activity.store(current);
+}
+void finishActivity() {
+    if (auto current = activity.exchange(nullptr)) {
+        INFO("Requesting a clean exit through GameActivity_finish");
+        finish(current);
+    }
+}
 struct Launch {
     std::vector<string> args;
     string profile, ticket;
@@ -77,6 +98,8 @@ pid=$1
 ticket=$2
 pending=$3
 shift 3
+[ -x "$1" ] && [ -f "$pending" ] && [ -f "$ticket" ] || exit 1
+printf R || exit 1
 i=0
 while [ -d "/proc/$pid" ]; do
     if IFS= read -r state 2>/dev/null < "/proc/$pid/stat"; then
@@ -92,6 +115,39 @@ done
 exec "$@" </dev/null >/dev/null 2>&1
 )sh";
 } // namespace
+void observeGameActivity(RegisterHook reg) {
+    auto menu = dlopen("libmcpelauncher_menu.so", RTLD_NOW);
+    if (!menu || dlsym(menu, "lunar_request_exit_v1") || !canReopen())
+        return;
+    reg("GameActivity_onCreate", reinterpret_cast<void *>(&onCreate), &originalCreate);
+}
+ExitGame activityExit() {
+    if (!activity.load())
+        return nullptr;
+    if (!finish) {
+        // MCPelauncher redirects GameActivity_finish to its graceful shutdown
+        // handler. The Android implementation alone does not close this client.
+        auto api = dlopen("libmcpelauncher_mod.so", RTLD_NOW);
+        using HostSymbol = void *(*)(void *, const char *);
+        auto symbol = api ? reinterpret_cast<HostSymbol>(dlsym(api, "mcpelauncher_host_dlsym")) : nullptr;
+        using HostInfo = int (*)(const void *, Dl_info *);
+        auto info = symbol ? reinterpret_cast<HostInfo>(symbol(nullptr, "dladdr")) : nullptr;
+        if (!info)
+            return nullptr;
+        auto game = dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
+        if (!game)
+            return nullptr;
+        auto callback = dlsym(game, "GameActivity_finish");
+        dlclose(game);
+        Dl_info owner{}, launcher{};
+        if (!callback || !info(callback, &owner) ||
+            !info(dlsym(api, "mcpelauncher_preinithook"), &launcher) || owner.dli_fbase != launcher.dli_fbase)
+            return nullptr;
+        finish = reinterpret_cast<Finish>(callback);
+        INFO("Automatic restart available through the stock launcher");
+    }
+    return finishActivity;
+}
 bool canReopen() {
     if (!plan.initialized) {
         plan.initialized = true;
@@ -114,6 +170,44 @@ bool reopening() {
     hasWaiter();
     return plan.child > 0 && !plan.ticket.empty() && stamp(plan.ticket).inode;
 }
+bool waiterReady() {
+    return reopening() && stamp(plan.ticket).size == 1;
+}
+// Check at the point of exit, including after the startup countdown.
+// This cannot detect remote multiplayer sessions. Still require user confirmation.
+bool worldFilesClosed() {
+    auto dir = opendir("/proc/self/fd");
+    if (!dir)
+        return false;
+    bool safe = true;
+    for (;;) {
+        errno = 0;
+        auto entry = readdir(dir);
+        if (!entry) {
+            safe = errno == 0;
+            break;
+        }
+        if (entry->d_name[0] == '.')
+            continue;
+        auto link = string("/proc/self/fd/") + entry->d_name;
+        char target[4096];
+        auto count = readlink(link.c_str(), target, sizeof target);
+        if (count < 0 && errno == ENOENT)
+            continue; // Closed by another thread during enumeration.
+        if (count <= 0 || count == ssize_t(sizeof target)) {
+            safe = false;
+            break;
+        }
+        auto path = lower(string(target, count));
+        if (path.find("/minecraftworlds/") != string::npos ||
+            path.find("/minecraftworldsinternal/") != string::npos) {
+            safe = false;
+            break;
+        }
+    }
+    closedir(dir);
+    return safe;
+}
 void cancelReopen() {
     if (!plan.ticket.empty())
         unlink(plan.ticket.c_str());
@@ -135,7 +229,7 @@ bool armReopen() {
     File ticket(fopen(plan.ticket.c_str(), "wx"), fclose);
     if (!ticket)
         return false;
-    ticket.reset();
+    const int readyFd = fileno(ticket.get());
     std::vector<string> command{"/bin/sh",
                                 "-c",
                                 waitScript,
@@ -151,6 +245,12 @@ bool armReopen() {
     auto argv = args.data();
     auto child = fork();
     if (child == 0) {
+        // A byte from the running script confirms exec succeeded. Never reopen
+        // the ticket by name here, since the parent may have canceled it.
+        if (dup2(readyFd, STDOUT_FILENO) < 0)
+            _exit(127);
+        if (readyFd != STDOUT_FILENO)
+            close(readyFd);
         execv("/bin/sh", argv);
         _exit(127);
     }

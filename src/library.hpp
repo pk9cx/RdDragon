@@ -26,10 +26,16 @@ struct Storage {
     string directory, pending, previous;
 };
 const Storage &storage();
+using RegisterHook = void (*)(const char *, void *, void **);
+using ExitGame = void (*)();
+void observeGameActivity(RegisterHook reg);
+ExitGame activityExit();
 bool canReopen();
 bool hasWaiter();
 bool reopening();
 bool armReopen();
+bool waiterReady();
+bool worldFilesClosed();
 void cancelReopen();
 bool looksAndroid(const string &path);
 void loadLibrary(Catalog &c);

@@ -161,8 +161,7 @@ void start() {
         return;
     }
     void *api = dlopen("libmcpelauncher_mod.so", RTLD_NOW);
-    using Register = void (*)(const char *, void *, void **);
-    auto reg = api ? reinterpret_cast<Register>(dlsym(api, "mcpelauncher_preinithook")) : nullptr;
+    auto reg = api ? reinterpret_cast<RegisterHook>(dlsym(api, "mcpelauncher_preinithook")) : nullptr;
     if (!reg) {
         WARN("Missing mod API. Keeping original materials.");
         return;
@@ -183,6 +182,8 @@ void start() {
     }
     rebuild();
     reg("AAssetManager_open", reinterpret_cast<void *>(&openAsset), nullptr);
+    if (state.game[0] == 1 && state.game[1] == 26)
+        observeGameActivity(reg);
 }
 } // namespace rddragon
 

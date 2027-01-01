@@ -2,7 +2,6 @@
 
 A RenderDragon shader loader for **MCPelauncher on Linux x86_64**. Import a local shader pack, choose a variant, and switch shaders from the in-game **Mods** menu. RdDragon updates **Global Resources** for the selected profile while keeping your other resource packs in their existing order.
 
-[Install](#install)
 
 ![Sunlight streaming through the trees above a misty valley in Minecraft Bedrock](docs/images/GIF2.webp)
 

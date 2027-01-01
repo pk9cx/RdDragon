@@ -43,7 +43,7 @@ To switch back to a pack you already imported, select it from the list. The **Ac
 
 ## Build from source
 
-**Requirements:** CMake, Ninja and [Android NDK r27d](https://github.com/android/ndk/wiki/Unsupported-Downloads).
+**Requirements:** CMake 3.22+, Ninja and [Android NDK r27d](https://github.com/android/ndk/wiki/Unsupported-Downloads).
 
 ```bash
 export ANDROID_NDK_HOME="$HOME/android-ndk-r27d"
